@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Immersive Particle Galaxy</title>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+        canvas { display: block; }
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 1.2rem; text-align: center; pointer-events: none;
+            z-index: 10;
+        }
+        #video-container {
+            position: absolute; bottom: 20px; right: 20px; width: 180px; height: 135px;
+            border: 1px solid rgba(255,255,255,0.2); border-radius: 8px; overflow: hidden;
+            transform: scaleX(-1); opacity: 0.7;
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        .hint {
+            position: absolute; top: 20px; left: 20px; color: rgba(255,255,255,0.6);
+            background: rgba(0,0,0,0.4); padding: 15px; border-radius: 8px; pointer-events: none;
+            backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.1);
+        }
+    </style>
+</head>
+<body>
+
+<div id="loading">正在校准星路导航...</div>
+<div class="hint">
+    <h3 class="text-white font-bold mb-2">交互粒子星系 v2.5</h3>
+    <ul class="text-xs space-y-1">
+        <li>🌀 恒定旋转：星系模式平稳转动，文字自动对齐正面</li>
+        <li>📏 距离感应：手掌靠近镜头文字变大，远离则变小</li>
+        <li>☝️ 左手 "1, 2, 3, 4"：触发纪念语，手势3支持双行显示</li>
+        <li>✋ 右手张开：控制星系旋转，握拳聚集成球</li>
+        <li>🙌 双手张开：2026 新年祝福 + 盛大烟花</li>
+    </ul>
+</div>
+
+<div id="video-container">
+    <video id="input_video"></video>
+</div>
+
+<script>
+    const videoElement = document.getElementById('input_video');
+    const loadingElement = document.getElementById('loading');
+    
+    let scene, camera, renderer, particles;
+    let particleCount = 35000; 
+    let positions = new Float32Array(particleCount * 3);
+    let colors = new Float32Array(particleCount * 3);
+    let targetPositions = new Float32Array(particleCount * 3);
+    
+    let handData = { left: null, right: null };
+    let currentMode = 'GALAXY'; 
+    let textState = ""; 
+    let baseRotation = 0;
+    
+    let defaultRotationSpeed = 0.005; 
+    let targetRotationSpeed = 0.005;
+    let currentRotationSpeed = 0.005;
+    let expansionLerp = 1.0; 
+
+    let fireworks = [];
+
+    const SUN_COLOR = new THREE.Color(0xff6611);
+    const PLANET_COLORS = [0xbbbbbb, 0xffcc00, 0x4477ff, 0xff4422, 0xddbb77, 0xffaa99, 0xaaddff, 0x5566ff];
+
+    function createCircleTexture() {
+        const size = 128;
+        const canvas = document.createElement('canvas');
+        canvas.width = size; canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const center = size / 2;
+        const gradient = ctx.createRadialGradient(center, center, 0, center, center, center);
+        gradient.addColorStop(0, 'rgba(255,255,255,1)');
+        gradient.addColorStop(0.2, 'rgba(255,255,255,0.7)');
+        gradient.addColorStop(0.5, 'rgba(255,255,255,0.2)');
+        gradient.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, size, size);
+        return new THREE.CanvasTexture(canvas);
+    }
+
+    function initThree() {
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 8000);
+        camera.position.set(0, 140, 320); 
+        camera.lookAt(0, -10, 0);
+
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        const geometry = new THREE.BufferGeometry();
+        resetToGalaxy();
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+        const material = new THREE.PointsMaterial({
+            size: 7.5,
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.8,
+            map: createCircleTexture(),
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        window.addEventListener('resize', onWindowResize);
+    }
+
+    function spawnLargeFirework() {
+        const x = (Math.random() - 0.5) * 700;
+        const y = 80 + Math.random() * 200; 
+        const z = (Math.random() - 0.5) * 500;
+        const color = new THREE.Color().setHSL(Math.random(), 1.0, 0.65);
+        
+        const fwGeometry = new THREE.BufferGeometry();
+        const count = 450; 
+        const fwPos = new Float32Array(count * 3);
+        const fwVel = [];
+        
+        for(let i=0; i<count; i++) {
+            fwPos[i*3] = x; fwPos[i*3+1] = y; fwPos[i*3+2] = z;
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            const speed = 7 + Math.random() * 10; 
+            fwVel.push({
+                x: Math.sin(phi) * Math.cos(theta) * speed,
+                y: Math.sin(phi) * Math.sin(theta) * speed,
+                z: Math.cos(phi) * speed
+            });
+        }
+        
+        fwGeometry.setAttribute('position', new THREE.BufferAttribute(fwPos, 3));
+        const fwMaterial = new THREE.PointsMaterial({
+            size: 11, color: color, transparent: true, map: createCircleTexture(),
+            blending: THREE.AdditiveBlending, depthWrite: false
+        });
+        const fwPoints = new THREE.Points(fwGeometry, fwMaterial);
+        scene.add(fwPoints);
+        fireworks.push({ mesh: fwPoints, velocities: fwVel, age: 0 });
+    }
+
+    function updateFireworks() {
+        for (let i = fireworks.length - 1; i >= 0; i--) {
+            const f = fireworks[i];
+            const pos = f.mesh.geometry.attributes.position.array;
+            f.age++;
+            for (let j = 0; j < f.velocities.length; j++) {
+                const j3 = j * 3;
+                pos[j3] += f.velocities[j].x;
+                pos[j3+1] += f.velocities[j].y;
+                pos[j3+2] += f.velocities[j].z;
+                f.velocities[j].y -= 0.14; 
+                f.velocities[j].x *= 0.95;
+                f.velocities[j].z *= 0.95;
+            }
+            f.mesh.geometry.attributes.position.needsUpdate = true;
+            f.mesh.material.opacity = 1.0 - (f.age / 100);
+            if (f.age > 100) {
+                scene.remove(f.mesh);
+                fireworks.splice(i, 1);
+            }
+        }
+    }
+
+    function resetToGalaxy() {
+        for (let i = 0; i < particleCount; i++) {
+            let x, y, z;
+            const i3 = i * 3;
+            if (i < 8000) { 
+                const r = Math.pow(Math.random(), 2) * 90;
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                x = r * Math.sin(phi) * Math.cos(theta);
+                y = r * Math.sin(phi) * Math.sin(theta);
+                z = r * Math.cos(phi);
+                colors[i3] = SUN_COLOR.r; colors[i3+1] = SUN_COLOR.g; colors[i3+2] = SUN_COLOR.b;
+            } else if (i < 18000) { 
+                const pIdx = Math.floor((i - 8000) / 1250);
+                const r = 140 + pIdx * 80;
+                const ang = Math.random() * Math.PI * 2;
+                x = Math.cos(ang) * r + (Math.random()-0.5)*45;
+                y = (Math.random()-0.5)*35;
+                z = Math.sin(ang) * r + (Math.random()-0.5)*45;
+                const c = new THREE.Color(PLANET_COLORS[pIdx] || 0xffffff);
+                colors[i3] = c.r; colors[i3+1] = c.g; colors[i3+2] = c.b;
+            } else { 
+                const radius = 300 + Math.random() * 1200;
+                const angle = Math.random() * Math.PI * 2;
+                x = Math.cos(angle) * radius + (Math.random()-0.5)*180;
+                y = (Math.random()-0.5)*450; 
+                z = Math.sin(angle) * radius + (Math.random()-0.5)*180;
+                colors[i3] = 0.85; colors[i3+1] = 0.9; colors[i3+2] = 1.0;
+            }
+            targetPositions[i3] = x; targetPositions[i3+1] = y; targetPositions[i3+2] = z;
+        }
+    }
+
+    function transitionToText(text) {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = 1600;
+        canvas.height = 600; // 稍微增加高度以适应多行
+        ctx.fillStyle = 'white';
+        
+        // 分行逻辑
+        const lines = text.split('\n');
+        const fontSize = text.length > 15 ? 100 : 130;
+        ctx.font = `bold ${fontSize}px "Microsoft YaHei", sans-serif`; 
+        ctx.textAlign = 'center';
+        
+        if (lines.length === 1) {
+            ctx.fillText(text, 800, 300);
+        } else {
+            // 如果是多行，分别绘制
+            ctx.fillText(lines[0], 800, 240);
+            ctx.fillText(lines[1], 800, 400);
+        }
+        
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const pts = [];
+        for (let y = 0; y < canvas.height; y += 2) {
+            for (let x = 0; x < canvas.width; x += 2) {
+                if (imgData.data[(Math.floor(y) * canvas.width + Math.floor(x)) * 4 + 3] > 110) {
+                    pts.push({ x: (x - 800) * 1.1, y: (300 - y) * 1.1 });
+                }
+            }
+        }
+        for (let i = 0; i < particleCount; i++) {
+            const i3 = i * 3;
+            const p = pts[i % pts.length];
+            targetPositions[i3] = p.x;
+            targetPositions[i3+1] = p.y;
+            targetPositions[i3+2] = (Math.random() - 0.5) * 10;
+        }
+    }
+
+    function gatherToBall() {
+        for (let i = 0; i < particleCount; i++) {
+            const i3 = i * 3;
+            const r = 110 + Math.random() * 45;
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            targetPositions[i3] = r * Math.sin(phi) * Math.cos(theta);
+            targetPositions[i3+1] = r * Math.sin(phi) * Math.sin(theta);
+            targetPositions[i3+2] = r * Math.cos(phi);
+        }
+    }
+
+    function isFist(landmarks) {
+        const tips = [8, 12, 16, 20];
+        return tips.every(tip => landmarks[tip].y > landmarks[tip-2].y);
+    }
+
+    function onResults(results) {
+        loadingElement.style.display = 'none';
+        handData.left = null; handData.right = null;
+        if (results.multiHandLandmarks) {
+            results.multiHandLandmarks.forEach((lm, idx) => {
+                if (results.multiHandedness[idx].label === 'Right') handData.left = lm; 
+                else handData.right = lm;
+            });
+        }
+        processInput();
+    }
+
+    function processInput() {
+        const left = handData.left;
+        const right = handData.right;
+        let nextMode = 'GALAXY';
+        let nextText = "";
+        let distFactor = 1.0;
+
+        const activeHand = right || left;
+        if (activeHand) {
+            const dx = activeHand[17].x - activeHand[5].x;
+            const dy = activeHand[17].y - activeHand[5].y;
+            const handSize = Math.sqrt(dx*dx + dy*dy);
+            distFactor = THREE.MathUtils.clamp(THREE.MathUtils.mapLinear(handSize, 0.05, 0.28, 0.3, 5.5), 0.3, 6.5);
+        }
+
+        if (right) {
+            if (isFist(right)) {
+                nextMode = 'BALL';
+            } else {
+                nextMode = 'GALAXY';
+                const handMoveSpeed = Math.atan2(right[9].y - right[0].y, right[9].x - right[0].x) * 0.08;
+                if (Math.abs(handMoveSpeed) > 0.008) {
+                    targetRotationSpeed = handMoveSpeed;
+                }
+            }
+        } else {
+            targetRotationSpeed = defaultRotationSpeed;
+        }
+
+        if (left) {
+            const fCount = [8, 12, 16, 20].filter(t => left[t].y < left[t-2].y).length;
+            if (fCount === 1) { nextMode = 'TEXT'; nextText = "Hi, Enk"; }
+            else if (fCount === 2) { nextMode = 'TEXT'; nextText = "我是KK"; }
+            else if (fCount === 3) { nextMode = 'TEXT'; nextText = "这是我们\n一起跨的第一个年"; }
+            else if (fCount === 4) { nextMode = 'TEXT'; nextText = "祝我们 来日方长"; }
+            
+            if (right && !isFist(right) && fCount >= 4) {
+                if (currentMode !== 'NEWYEAR') {
+                    for(let i=0; i<6; i++) setTimeout(spawnLargeFirework, i * 380);
+                }
+                nextMode = 'NEWYEAR'; nextText = "2026 新年快乐！";
+            }
+        }
+
+        expansionLerp += (distFactor - expansionLerp) * 0.15;
+
+        if (currentMode !== nextMode || textState !== nextText) {
+            currentMode = nextMode;
+            textState = nextText;
+            if (currentMode === 'TEXT' || currentMode === 'NEWYEAR') transitionToText(textState);
+            else if (currentMode === 'BALL') gatherToBall();
+            else resetToGalaxy();
+        }
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        const time = Date.now() * 0.001;
+        
+        currentRotationSpeed += (targetRotationSpeed - currentRotationSpeed) * 0.025;
+        baseRotation += currentRotationSpeed;
+
+        updateFireworks();
+
+        const posAttr = particles.geometry.attributes.position;
+        const isText = (currentMode === 'TEXT' || currentMode === 'NEWYEAR');
+
+        for (let i = 0; i < particleCount; i++) {
+            const i3 = i * 3;
+            
+            let tX = targetPositions[i3] * expansionLerp;
+            let tY = targetPositions[i3+1] * expansionLerp;
+            let tZ = targetPositions[i3+2] * expansionLerp;
+
+            if (isText) {
+                tX += Math.sin(time * 2 + i * 0.05) * 5;
+                tY += Math.cos(time * 1.5 + i * 0.03) * 4;
+                tZ += Math.sin(time * 1 + i * 0.1) * 2;
+            } else {
+                const s = Math.sin(baseRotation);
+                const c = Math.cos(baseRotation);
+                const rx = tX * c - tZ * s;
+                const rz = tX * s + tZ * c;
+                tX = rx; tZ = rz;
+            }
+
+            const dx = tX - positions[i3];
+            const dy = tY - positions[i3+1];
+            const dz = tZ - positions[i3+2];
+
+            const lerpSpeed = isText ? 0.15 : 0.08;
+            const swirl = isText ? 0 : 0.085;
+
+            positions[i3] += dx * lerpSpeed - dz * swirl;
+            positions[i3+1] += dy * lerpSpeed;
+            positions[i3+2] += dz * lerpSpeed + dx * swirl;
+        }
+
+        posAttr.needsUpdate = true;
+        
+        if (currentMode === 'NEWYEAR') {
+            particles.material.size = (10 + Math.sin(time * 15) * 4) * Math.sqrt(expansionLerp/2);
+            particles.material.opacity = 0.65;
+        } else if (isText) {
+            particles.material.size = 5.5 * Math.sqrt(expansionLerp/2);
+            particles.material.opacity = 0.6;
+        } else {
+            particles.material.size = 7.5;
+            particles.material.opacity = 0.8;
+        }
+        
+        renderer.render(scene, camera);
+    }
+
+    function onWindowResize() {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    window.onload = () => {
+        initThree();
+        const hands = new Hands({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+        hands.onResults(onResults);
+        const camera_mp = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({ image: videoElement }); },
+            width: 640, height: 480
+        });
+        camera_mp.start();
+        animate();
+    };
+</script>
+</body>
+</html>
